@@ -41,6 +41,7 @@ import {
 } from 'pixi.js';
 import CustomizeColumnOrderDialog from './CustomizeColumnOrderDialog';
 import DataCol from './DataCol';
+import {DesignCountState, formatDesignCountText} from './DesignCount';
 import GridLines from './GridLines';
 import MarkerBoxView from './MarkerBoxView';
 import SelectionBox from './SelectionBox';
@@ -118,20 +119,19 @@ export default class DesignBrowserMode extends GameMode {
     protected setup(): void {
         super.setup();
 
-        this._content.position.set(10, 86);
+        // Leave room in the header for the vote status and design count lines
+        this._content.position.set(10, 106);
         this.uiLayer.addChild(this._content);
 
-        this._votesText = new Text({
-            text: 'You have...',
-            style: {
-                fontFamily: Fonts.STDFONT,
-                fontSize: 14,
-                fill: 0xffffff,
-                tagStyles: {bold: {fontWeight: FontWeight.BOLD}}
-            }
-        });
+        this._votesText = this.createHeaderText('You have...');
         this._votesText.position.set(20, 52);
         this.uiLayer.addChild(this._votesText);
+
+        this._designCountText = this.createHeaderText(
+            formatDesignCountText(this._designCountState, 0, null)
+        );
+        this._designCountText.position.set(20, 72);
+        this.uiLayer.addChild(this._designCountText);
 
         this._vSlider = new SliderBar(true);
         this._vSlider.setProgress(0);
@@ -350,7 +350,7 @@ export default class DesignBrowserMode extends GameMode {
 
     private get contentHeight(): number {
         Assert.assertIsDefined(Flashbang.stageHeight);
-        return Flashbang.stageHeight - 120;
+        return Flashbang.stageHeight - 140;
     }
 
     private get _solDialogOffset() {
@@ -762,6 +762,7 @@ export default class DesignBrowserMode extends GameMode {
         }
 
         this._filteredSolutions = solutions;
+        this.updateDesignCount();
         this.setData(solutions, false, false);
         if (selectedSolution) this._currentSolutionIndex = this.getSolutionIndex(selectedSolution.nodeID);
         this.setScrollVertical(-1);
@@ -801,8 +802,19 @@ export default class DesignBrowserMode extends GameMode {
         // needlessly making concurrent refreshes)
         if (this._isRefreshing) return;
         this._isRefreshing = true;
+        if (this._designCountState === DesignCountState.UNAVAILABLE) {
+            this._designCountState = DesignCountState.LOADING;
+            this.updateDesignCount();
+        }
         return SolutionManager.instance.getSolutionsForPuzzle(this._puzzle.nodeID)
+            .then(() => {
+                this._designCountState = DesignCountState.LOADED;
+            })
             .catch(async (e) => {
+                if (this._designCountState === DesignCountState.LOADING) {
+                    this._designCountState = DesignCountState.UNAVAILABLE;
+                    this.updateDesignCount();
+                }
                 if (e.message === 'User does not have lab data access or has not yet solved this puzzle') {
                     let dialog;
                     if (!Eterna.playerID) {
@@ -830,6 +842,27 @@ export default class DesignBrowserMode extends GameMode {
             })
             .then(() => this.updateDataColumns())
             .finally(() => { this._isRefreshing = false; });
+    }
+
+    private createHeaderText(text: string): Text {
+        return new Text({
+            text,
+            style: {
+                fontFamily: Fonts.STDFONT,
+                fontSize: 14,
+                fill: 0xffffff,
+                tagStyles: {bold: {fontWeight: FontWeight.BOLD}}
+            }
+        });
+    }
+
+    private updateDesignCount(): void {
+        const filteredCount = this._filteredSolutions?.length ?? 0;
+        const totalCount = this._allSolutions?.length ?? null;
+        const text = formatDesignCountText(this._designCountState, filteredCount, totalCount);
+        if (this._designCountText != null && this._designCountText.text !== text) {
+            this._designCountText.text = text;
+        }
     }
 
     private updateVotes(): void {
@@ -1167,6 +1200,7 @@ export default class DesignBrowserMode extends GameMode {
     private _letterColorButton: GameButton;
     private _expColorButton: GameButton;
     private _votesText: Text;
+    private _designCountText: Text;
     private _selectionBox: SelectionBox;
     private _clickedSelectionBox: SelectionBox;
     private _markerBoxes: MarkerBoxView;
@@ -1199,4 +1233,5 @@ export default class DesignBrowserMode extends GameMode {
     private _initialSolution?: Solution;
     private _initSortOnSolution: boolean;
     private _isRefreshing: boolean = false;
+    private _designCountState: DesignCountState = DesignCountState.LOADING;
 }
