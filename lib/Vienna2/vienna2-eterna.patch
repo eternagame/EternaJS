@@ -1060,7 +1060,81 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
  /**
  *** fill "c", "fML" and "f5" arrays and return  optimal energy
  **/
-@@ -448,9 +479,16 @@
+@@ -437,20 +468,89 @@
+
+   if (length <= TURN) return 0;
+
++  int *splits = (int *)space(sizeof(int) * (length + 1));
++  /* At row i, bit a in pair_mask[q] represents a permitted
++     inner pair (i+1+a,q). At most MAXLOOP+1 offsets are needed. */
++  /* An upper bound on the number of AU, GU and GC pairs. This only
++     selects between equivalent scans, including under forced pairs. */
++  unsigned int a_count = 0, c_count = 0, g_count = 0, u_count = 0;
++  int standard = 1;
++  for (int t = 0; t < length && standard; t++) {
++    switch (string[t]) {
++      case 'A': ++a_count; break;
++      case 'C': ++c_count; break;
++      case 'G': ++g_count; break;
++      case 'U': ++u_count; break;
++      default: standard = 0;
++    }
++  }
++  double potential = (double)u_count * (a_count+g_count) + (double)g_count * c_count;
++  int use_masks = MAXLOOP <= 30 && (!standard ||
++      potential > 4.0*length);
++  unsigned int *pair_mask = use_masks ? space(sizeof(*pair_mask) * (length + 1)) : NULL;
++  /* For the generic mismatchI shapes, the energy separates into
++     size/asymmetry plus one mismatch at each end. Cache the inner
++     mismatch with the paired-cell energy while that column is hot. */
++  int size_cost[MAXLOOP+1][MAXLOOP+1];
++  /* Vienna 2: 2 x n is generic only for n >= 4; 1 x n uses a separate table. */
++  unsigned int generic_shape[MAXLOOP+1] = {0};
++  int min_size[MAXLOOP+1];
++  for (int right = 2; use_masks && right <= MAXLOOP; right++) {
++    int first_left = (right == 2) ? 4 : ((right == 3) ? 3 : 2);
++    min_size[right] = INF;
++    for (int left = first_left; left <= MAXLOOP-right; left++) {
++      int asym = abs(left-right) * P->ninio[2];
++      size_cost[right][left] = P->internal_loop[left+right] + MIN2(MAX_NINIO, asym);
++      generic_shape[right] |= 1u << left;
++      min_size[right] = MIN2(min_size[right], size_cost[right][left]);
++    }
++  }
++  /* All past inner costs bound the live subset from below, including
++     after a ring slot expires. min_size bounds the admissible shapes. */
++  int *column_min = use_masks ? space(sizeof(*column_min) * (length + 1)) : NULL;
++  if (use_masks)
++    for (int q = 1; q <= length; q++) column_min[q] = INF;
++  int (*inner_cost)[32] = use_masks ? space(sizeof(*inner_cost) * (length + 1)) : NULL;
++  /* 1 x n uses the Vienna 2 mismatch1nI table for n >= 3. */
++  int (*one_cost)[32] = use_masks ? space(sizeof(*one_cost) * (length + 1)) : NULL;
++  for (int arm = 3; use_masks && arm < MAXLOOP; arm++) {
++    int cost = P->internal_loop[arm+1] + MIN2(MAX_NINIO, (arm-1) * P->ninio[2]);
++    size_cost[1][arm] = size_cost[arm][1] = cost;
++  }
+   for (i = length-TURN-1; i >= 1; i--) { /* i,j in [1..length] */
++    int count = 0;
++
++    /* Older p values move one bit up. The 32-slot ring cannot wrap
++       onto a live p because MAXLOOP is 30. */
++    for (int q = i+TURN+2; use_masks && q < length; q++) {
++      int p = i+1, pq = indx[q]+p, inner_type = ptype[pq];
++      pair_mask[q] = (pair_mask[q] << 1) | (inner_type != 0);
++      if (inner_type) {
++        inner_cost[q][p & 31] = c[pq] + P->mismatchI[rtype[inner_type]][S1[q+1]][S1[p-1]];
++        column_min[q] = MIN2(column_min[q], inner_cost[q][p & 31]);
++        one_cost[q][p & 31] = c[pq] + P->mismatch1nI[rtype[inner_type]][S1[q+1]][S1[p-1]];
++      }
++    }
+
+     for (j = i+TURN+1; j <= length; j++) {
+       int p, q, ij, jj, ee;
+-      int minq, maxq, l1, up, c0, c1, c2, c3;
++      int maxq, l1, up, c0, c1, c2, c3;
+       int MLenergy;
+       ij = indx[j]+i;
+       bonus = 0;
        type = ptype[ij];
        energy = INF;
        /* enforcing structure constraints */
@@ -1080,18 +1154,127 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
  
        no_close = (((type==3)||(type==4))&&noGUclosure&&(bonus==0));
  
-@@ -480,8 +518,8 @@
-               if (no_close||(type_2==3)||(type_2==4))
-                 if ((p>i+1)||(q<j-1)) continue;  /* continue unless stack */
+@@ -467,28 +567,65 @@
+           closing pair.
+           --------------------------------------------------------*/
  
+-        for (p = i+1; p <= MIN2(j-2-TURN,i+MAXLOOP+1) ; p++) {
+-          minq = j-i+p-MAXLOOP-2;
+-          if (minq<p+1+TURN) minq = p+1+TURN;
+-          for (q = minq; q < j; q++) {
+-            type_2 = ptype[indx[q]+p];
+-
+-            if (type_2==0) continue;
+-            type_2 = rtype[type_2];
+-
+-            if (noGUclosure)
+-              if (no_close||(type_2==3)||(type_2==4))
+-                if ((p>i+1)||(q<j-1)) continue;  /* continue unless stack */
+-
 -            energy = E_IntLoop(p-i-1, j-q-1, type, type_2,
 -                                S1[i+1], S1[j-1], S1[p-1], S1[q+1], P);
-+            energy = E_IntLoopNew(p-i-1, j-q-1, type, type_2,
-+                                S1[i+1], S1[j-1], S1[p-1], S1[q+1], i, p, j, q, P);
+-
+-            ee = energy+c[indx[q]+p];
+-            new_c = MIN2(new_c, ee);
+-            if ((p==i+1)&&(j==q+1)) stackEnergy = energy; /* remember stack energy */
++        if (!use_masks) {
++          for (p = i+1; p <= MIN2(j-2-TURN, i+MAXLOOP+1); p++) {
++            int minq = j-i+p-MAXLOOP-2;
++            if (minq < p+1+TURN) minq = p+1+TURN;
++            for (q = minq; q < j; q++) {
++              type_2 = ptype[indx[q]+p];
++              if (!type_2) continue;
++              type_2 = rtype[type_2];
++              if (noGUclosure && (no_close || type_2 == 3 || type_2 == 4) && (p>i+1 || q<j-1))
++                continue;
++              energy = E_IntLoopNew(p-i-1, j-q-1, type, type_2, S1[i+1], S1[j-1],
++                          S1[p-1], S1[q+1], i, p, j, q, P);
++              new_c = MIN2(new_c, energy + c[indx[q]+p]);
++              if (p==i+1 && q==j-1) stackEnergy = energy;
++            }
++          }
++        } else {
++          /* Keep q fixed so consecutive p entries share one matrix column. */
++          int outer_mismatch = P->mismatchI[type][S1[i+1]][S1[j-1]];
++          int outer_one = P->mismatch1nI[type][S1[i+1]][S1[j-1]];
++          int generic_allowed = !noGUclosure && (i != binding_site_i || j != binding_site_j);
++          for (q = j-1; q >= i+TURN+2 && q >= j-MAXLOOP-1; q--) {
++            int right = j-q-1;
++            unsigned int mask = pair_mask[q] & ((1u << (MAXLOOP-right+1)) - 1u);
++            if (generic_allowed) {
++              unsigned int generic = mask & generic_shape[right];
++              mask &= ~generic_shape[right];
++              if (generic && column_min[q] + min_size[right] + outer_mismatch >= new_c)
++                generic = 0;
++              unsigned int one_arm = right == 1 ? mask & ~7u : (right >= 3 ? mask & 2u : 0u);
++              mask &= ~one_arm;
++              while (one_arm) {
++                int left = __builtin_ctz(one_arm);
++                one_arm &= one_arm - 1u;
++                int term = one_cost[q][(i+1+left) & 31] + size_cost[right][left] + outer_one;
++                new_c = MIN2(new_c, term);
++              }
++              while (generic) {
++                int left = __builtin_ctz(generic);
++                generic &= generic - 1u;
++                int term = inner_cost[q][(i+1+left) & 31] + size_cost[right][left] + outer_mismatch;
++                new_c = MIN2(new_c, term);
++              }
++            }
++            while (mask) {
++              int left = __builtin_ctz(mask);
++              mask &= mask - 1u;
++              p = i+1+left;
++              type_2 = rtype[(int)ptype[indx[q]+p]];
++              if (noGUclosure && (no_close || type_2 == 3 || type_2 == 4) && (left || right))
++                continue;
++              energy = E_IntLoopNew(left, right, type, type_2, S1[i+1], S1[j-1],
++                          S1[p-1], S1[q+1], i, p, j, q, P);
++              new_c = MIN2(new_c, energy + c[indx[q]+p]);
++              if (left == 0 && right == 0) stackEnergy = energy;
++            }
++          }
++        }
+
+-          } /* end q-loop */
+-        } /* end p-loop */
+         /* multi-loop decomposition ------------------------*/
+
  
-             ee = energy+c[indx[q]+p];
-             new_c = MIN2(new_c, ee);
-@@ -1040,8 +1078,15 @@
+@@ -605,8 +742,18 @@
+       }
+
+       /* modular decomposition -------------------------------*/
+-      for (decomp = INF, k = i + 1 + TURN; k <= j - 2 - TURN; k++)
++      /* A free unpaired extension means earlier splits have a no worse
++         right cost. Keep only strict improvements of the left cost. */
++      k = j - 2 - TURN;
++      if (k >= i + 1 + TURN &&
++          (P->MLbase != 0 || count == 0 || Fmi[k] < Fmi[splits[count - 1]]))
++        splits[count++] = k;
++
++      decomp = INF;
++      for (int s = 0; s < count; ++s) {
++        k = splits[s];
+         decomp = MIN2(decomp, Fmi[k]+fML[indx[j]+k+1]);
++      }
+       DMLi[j] = decomp;               /* store for use in ML decompositon */
+       new_fML = MIN2(new_fML,decomp);
+
+@@ -644,6 +791,12 @@
+     }
+   }
+
++  free(column_min);
++  free(one_cost);
++  free(inner_cost);
++  free(pair_mask);
++  free(splits);
++
+   /* calculate energies of 5' and 3' fragments */
+
+   f5[TURN+1]= 0;
+@@ -1040,8 +1193,15 @@
  
      bonus = 0;
      if (struct_constrained) {
@@ -1109,7 +1292,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
      }
      if (noLonelyPairs)
        if (cij == c[ij]){
-@@ -1078,8 +1123,8 @@
+@@ -1078,8 +1238,8 @@
              if ((p>i+1)||(q<j-1)) continue;  /* continue unless stack */
  
          /* energy = oldLoopEnergy(i, j, p, q, type, type_2); */
@@ -1120,7 +1303,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
  
          new = energy+c[indx[q]+p]+bonus;
          traced = (cij == new);
-@@ -1233,7 +1278,7 @@
+@@ -1233,7 +1393,7 @@
        nrerror("backtracking failed in repeat_gquad");
      }
    repeat_gquad_exit:
@@ -1129,7 +1312,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
  
    } /* end of infinite while loop */
  
-@@ -1347,6 +1392,8 @@
+@@ -1347,6 +1507,8 @@
    if (init_length < 0) init_length=0;
  }
  
@@ -1138,7 +1321,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
  /*---------------------------------------------------------------------------*/
  PUBLIC float energy_of_structure(const char *string, const char *structure, int verbosity_level){
    return energy_of_struct_par(string, structure, NULL, verbosity_level);
-@@ -1596,6 +1643,7 @@
+@@ -1596,6 +1758,7 @@
    length = S[0];
  /*   energy =  backtrack_type=='M' ? ML_Energy(0, 0) : ML_Energy(0, 1); */
      energy =  backtrack_type=='M' ? energy_of_ml_pt(0, ptable) : energy_of_extLoop_pt(0, ptable);
@@ -1146,7 +1329,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
    if (verbosity_level>0)
      printf("External loop                           : %5d\n", energy);
    for (i=1; i<=length; i++) {
-@@ -1606,6 +1654,7 @@
+@@ -1606,6 +1769,7 @@
    for (i=1; !SAME_STRAND(i,length); i++) {
      if (!SAME_STRAND(i,pair_table[i])) {
        energy+=P->DuplexInit;
@@ -1154,7 +1337,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
        break;
      }
    }
-@@ -1726,6 +1775,7 @@
+@@ -1726,6 +1890,7 @@
        }
      }
  
@@ -1162,7 +1345,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
    if (verbosity_level>0)
      printf("External loop                           : %5d\n", en0);
    energy += en0;
-@@ -1766,9 +1816,10 @@
+@@ -1766,9 +1931,10 @@
      }
      /* energy += LoopEnergy(i, j, p, q, type, type_2); */
      if ( SAME_STRAND(i,p) && SAME_STRAND(q,j) )
@@ -1174,7 +1357,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
      if (verbosity_level>0)
        printf("Interior loop (%3d,%3d) %c%c; (%3d,%3d) %c%c: %5d\n",
               i,j,string[i-1],string[j-1],p,q,string[p-1],string[q-1], ee);
-@@ -1784,6 +1835,7 @@
+@@ -1784,6 +1950,7 @@
      else
        ee = energy_of_extLoop_pt(cut_in_loop(i), pair_table);
      energy += ee;
@@ -1182,7 +1365,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
      if (verbosity_level>0)
        printf("Hairpin  loop (%3d,%3d) %c%c              : %5d\n",
               i, j, string[i-1],string[j-1], ee);
-@@ -1805,6 +1857,7 @@
+@@ -1805,6 +1972,7 @@
      ee = (ii==0) ? energy_of_ml_pt(i, pair_table) : energy_of_extLoop_pt(ii, pair_table);
    }
    energy += ee;
@@ -1190,7 +1373,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
    if (verbosity_level>0)
      printf("Multi    loop (%3d,%3d) %c%c              : %5d\n",
             i,j,string[i-1],string[j-1],ee);
-@@ -2211,8 +2264,8 @@
+@@ -2211,8 +2379,8 @@
      }
      /* energy += LoopEnergy(i, j, p, q, type, type_2); */
      if ( SAME_STRAND(i,p) && SAME_STRAND(q,j) )
@@ -1201,7 +1384,7 @@ diff -X .gitignore -ur ViennaRNA-2.1.8_stock/lib/fold.c ViennaRNA-2.1.8/lib/fold
      else
        energy = energy_of_extLoop_pt(cut_in_loop(i), pair_table);
    }
-@@ -2448,6 +2501,19 @@
+@@ -2448,6 +2616,19 @@
  
  /*---------------------------------------------------------------------------*/
  
