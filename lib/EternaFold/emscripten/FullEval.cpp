@@ -110,22 +110,14 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
 }
 
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString) {
-
+    static InferenceEngine<float>::DotPlotHistory history;
     if (!seqString.empty() && seqString.find_first_not_of('A') == std::string::npos) {
+        history = {};
         return new DotPlotResult{0.0, {}};
     }
 
     InferenceEngine<float> inference_engine(predictionModel());
-    SStruct sstruct;
-    sstruct.LoadString(seqString);
-    inference_engine.LoadSequence(sstruct);
-
-    // MEA
-    inference_engine.ComputeDotPlotInside();
-    // float logZ_unconstrained = inference_engine.ComputeLogPartitionCoefficient();
-
-    inference_engine.ComputeOutside();
-    inference_engine.ComputePosterior();
+    inference_engine.ComputeUnconstrainedDotPlot(seqString, temperature_in, history);
 
     const auto& posterior = inference_engine.PosteriorValues();
     

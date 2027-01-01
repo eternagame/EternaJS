@@ -66,7 +66,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
 +    };
 +    SingleLoopWindows BuildSingleLoopWindows() const;
 +#endif
-+    template<bool DotPlot> void ComputeInsideImpl();
++    template<bool DotPlot, bool Partial = false> void ComputeInsideImpl(int edit = 0);
      void InitializeCache();
 +    void FillViterbi(int last_changed, bool reuse, const int* next_change);
      void FinalizeCounts();
@@ -104,11 +104,20 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
      // Viterbi inference
      void ComputeViterbi();
      RealT GetViterbiScore() const;
-@@ -333,12 +373,14 @@
+@@ -333,12 +373,23 @@
 
      // MEA inference
      void ComputeInside();
 +    void ComputeDotPlotInside();
++    // A single, unconstrained GetDotPlot request for this frozen model.
++    class DotPlotHistory {
++        friend class InferenceEngine<RealT>;
++        std::shared_ptr<const PredictionGeneration> generation;
++        std::string sequence;
++        double temperature = 0;
++        std::vector<RealT> fc, fm, fm1;
++    };
++    void ComputeUnconstrainedDotPlot(const std::string& sequence, double temperature, DotPlotHistory& history);
      RealT ComputeLogPartitionCoefficient() const;
      void ComputeOutside();
      std::vector<RealT> ComputeFeatureCountExpectations();
@@ -550,7 +559,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
              {
                  RealT best_v = RealT(NEG_INF);
                  int best_t = -1;
-@@ -4095,9 +4269,57 @@
+@@ -4095,9 +4269,102 @@
  // Run inside algorithm.
  //////////////////////////////////////////////////////////////////////
 
@@ -596,9 +605,54 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
 +#endif
 +}
 +
++// Fresh inputs, constraints, masks and scores on every request. Outside and
++// Posterior consume the repaired tables before ownership returns to history.
 +template<class RealT>
-+template<bool DotPlot>
-+void InferenceEngine<RealT>::ComputeInsideImpl()
++void InferenceEngine<RealT>::ComputeUnconstrainedDotPlot(const std::string& sequence, double temperature, DotPlotHistory& history)
++{
++    SStruct input;
++    input.LoadString(sequence);
++    const bool same_key = history.generation == prediction_generation &&
++                          history.sequence.size() == sequence.size() &&
++                          std::memcmp(&history.temperature, &temperature, sizeof(double)) == 0;
++    if (!same_key) history = DotPlotHistory{};
++    LoadSequence(input);
++    constexpr size_t budget = 32 * 1024 * 1024;
++    const bool retain = FAST_SINGLE_BRANCH_LOOPS && !PROFILE && !PARAMS_HELIX_LENGTH &&
++                        !PARAMS_ISOLATED_BASE_PAIR && prediction_generation &&
++                        size_t(SIZE) <= budget / (3 * sizeof(RealT)) &&
++                        std::isfinite(temperature) && sequence.find_first_not_of("ACGU") == std::string::npos;
++    int edit = 0; // 1-based; zero selects the original traversal
++    if (retain && same_key && !history.sequence.empty()) {
++        for (size_t k = 0; k < sequence.size(); ++k) {
++            if (sequence[k] == history.sequence[k]) continue;
++            if (edit) { edit = 0; break; }
++            edit = int(k) + 1;
++        }
++    }
++    auto swap_tables = [&] {
++        FCi.swap(history.fc);
++        FMi.swap(history.fm);
++        FM1i.swap(history.fm1);
++    };
++    history.sequence.clear();
++    if (retain) swap_tables();
++    else history = DotPlotHistory{};
++    if (edit) ComputeInsideImpl<true, true>(edit);
++    else ComputeDotPlotInside();
++    ComputeOutside();
++    ComputePosterior();
++    if (retain) {
++        swap_tables();
++        history.sequence = sequence;
++        history.temperature = temperature;
++        history.generation = prediction_generation;
++    }
++}
++
++template<class RealT>
++template<bool DotPlot, bool Partial>
++void InferenceEngine<RealT>::ComputeInsideImpl(int edit)
 +{
 +#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
 +    SingleLoopWindows windows;
@@ -608,16 +662,40 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
      InitializeCache();
          
  #if SHOW_TIMINGS
-@@ -4116,36 +4338,41 @@
+@@ -4107,45 +4374,59 @@
+     // initialization
+
+     F5i.clear(); F5i.resize(L+1, RealT(NEG_INF));
+-    FCi.clear(); FCi.resize(SIZE, RealT(NEG_INF));
+-    FMi.clear(); FMi.resize(SIZE, RealT(NEG_INF));
+-    FM1i.clear(); FM1i.resize(SIZE, RealT(NEG_INF));
++    if constexpr (!Partial) {
++        FCi.assign(SIZE, RealT(NEG_INF));
++        FMi.assign(SIZE, RealT(NEG_INF));
++        FM1i.assign(SIZE, RealT(NEG_INF));
++    }
+     
+ #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
+     FEi.clear(); FEi.resize(SIZE, RealT(NEG_INF));
      FNi.clear(); FNi.resize(SIZE, RealT(NEG_INF));
  #endif
 
+-    for (int i = L; i >= 0; i--)
+-    {
+-        for (int j = i; j <= L; j++)
 +    std::vector<RealT> fm2_row;
 +    if constexpr (DotPlot) fm2_row.resize(L+1);
-     for (int i = L; i >= 0; i--)
-     {
-+        if constexpr (DotPlot) std::fill(fm2_row.begin()+i, fm2_row.end(), RealT(NEG_INF));
-         for (int j = i; j <= L; j++)
++    for (int i = Partial ? edit : L; i >= 0; i--)
++    {
++        const int first = Partial ? std::max(i, edit-1) : i;
++        if constexpr (DotPlot) std::fill(fm2_row.begin()+first, fm2_row.end(), RealT(NEG_INF));
++        if constexpr (Partial) {
++            // The skipped prefix still supplies its split points, in PR order.
++            for (int k = i+1; k < first; ++k)
++                for (int end = first; end <= L; ++end)
++                    Fast_LogPlusEquals(fm2_row[end], FM1i[offset[i]+k] + FMi[offset[k]+end]);
++        }
++        for (int j = first; j <= L; j++)
          {
              
 -            // FM2[i,j] = SUM (i<k<j : FM1[i,k] + FM[k,j])
@@ -669,7 +747,15 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
  #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
 
              // FN[i,j] = optimal energy for substructure between positions
-@@ -4334,22 +4561,28 @@
+@@ -4300,6 +4581,7 @@
+             //
+             // Multi-branch loops are scored as [a + b * (# unpaired) + c * (# branches)]
+             
++            if constexpr (Partial) FCi[offset[i]+j] = RealT(NEG_INF);
+             if (0 < i && j < L && allow_paired[offset[i]+j+1])
+             {
+                 RealT sum_i = RealT(NEG_INF);
+@@ -4334,22 +4616,28 @@
                      RealT score_helix = (i+2 <= j ? ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
                      RealT score_other = ScoreJunctionB(i,j);
                      
@@ -704,7 +790,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
                          }
                      }
                  }
-@@ -4432,6 +4665,15 @@
+@@ -4432,6 +4720,15 @@
                  
                  FMi[offset[i]+j] = sum_i;
              }
@@ -720,7 +806,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
          }
      }
      
-@@ -4475,6 +4717,10 @@
+@@ -4475,6 +4772,10 @@
  template<class RealT>
  void InferenceEngine<RealT>::ComputeOutside()
  {
@@ -731,7 +817,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
      InitializeCache();
      
  #if SHOW_TIMINGS    
-@@ -4759,15 +5005,15 @@
+@@ -4759,15 +5060,15 @@
                      RealT score_helix = (i+2 <= j ? FCo[offset[i]+j] + ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
                      RealT score_other = FCo[offset[i]+j] + ScoreJunctionB(i,j);
                      
@@ -751,7 +837,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
                              
                              Fast_LogPlusEquals(FCptr[q], 
                                                 (p == i && q == j) ?
-@@ -5628,7 +5874,11 @@
+@@ -5628,7 +5929,11 @@
 
  template<class RealT>
  void InferenceEngine<RealT>::ComputePosterior()
@@ -764,7 +850,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
      posterior.clear();
      posterior.resize(SIZE, RealT(0));
      
-@@ -5641,30 +5891,7 @@
+@@ -5641,30 +5946,7 @@
          for (int j = i; j <= L; j++)
          {
              
@@ -796,7 +882,7 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
 
  #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
              
-@@ -5851,15 +6078,15 @@
+@@ -5851,15 +6133,15 @@
                      RealT score_helix = (i+2 <= j ? outside + ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
                      RealT score_other = outside + ScoreJunctionB(i,j);
                      
