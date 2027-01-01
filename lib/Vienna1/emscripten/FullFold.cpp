@@ -158,6 +158,17 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
     char* constraints = InitConstraints(string, structure);
 
     temperature = temperature_in;
+
+    // Many puzzles start with all A. Without constraints, no bases can pair.
+    if (structString.empty() && !seqString.empty() && backtrack_type == 'F'
+        && energy_set == 0 && nonstandards == nullptr
+        && seqString.find_first_not_of('A') == std::string::npos) {
+        // Keep the temperature-dependent parameters and pairing table in sync.
+        update_fold_params();
+        free(constraints);
+        return new FullFoldResult{0.0, std::string(seqString.size(), '.')};
+    }
+
     double energy = fold(string, constraints);
 
     FullFoldResult* result = new FullFoldResult();
