@@ -26,6 +26,7 @@ export = EternafoldLib;
 declare class EternafoldLib {
     FullEval (temperature_in: number, seqString: string, structString: string): EternafoldLib.FullEvalResult;
 
+    FoldStructure?(seqString: string): string;
     //FullFoldDefault(seqString: string, structString: string): EternafoldLib.FullFoldResult;
     FullFoldDefault(seqString: string, gamma: number): EternafoldLib.FullFoldResult;
 
