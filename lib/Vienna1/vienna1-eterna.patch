@@ -599,7 +599,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      }
    }
  
-@@ -241,6 +256,23 @@
+@@ -241,16 +256,34 @@
      return (float) energy/100.;
  }
  
@@ -623,7 +623,10 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  PRIVATE int fill_arrays(const char *string) {
    /* fill "c", "fML" and "f5" arrays and return  optimal energy */
  
-@@ -250,7 +282,7 @@
+   int   i, j, k, length, energy;
+   int   decomp, new_fML, max_separation;
++  int   *splits = (int *) space(sizeof(int) * (strlen(string) + 1));
+   int   no_close, type, type_2, tt;
    int   bonus=0;
  
    length = (int) strlen(string);
@@ -632,16 +635,18 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
    max_separation = (int) ((1.-LOCALITY)*(double)(length-2)); /* not in use */
  
    for (j=1; j<=length; j++) {
-@@ -263,8 +295,6 @@
+@@ -263,9 +296,8 @@
        if (uniq_ML) fM1[indx[j]+i] = INF;
      }
  
 -  if (length <= TURN) return 0; 
 -
    for (i = length-TURN-1; i >= 1; i--) { /* i,j in [1..length] */
++    int count = 0;
  
      for (j = i+TURN+1; j <= length; j++) {
-@@ -274,9 +304,16 @@
+       int p, q, ij;
+@@ -274,9 +306,16 @@
        type = ptype[ij];
  
        /* enforcing structure constraints */
@@ -661,7 +666,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  
        no_close = (((type==3)||(type==4))&&no_closingGU&&(bonus==0));
  
-@@ -309,8 +346,8 @@
+@@ -309,8 +348,8 @@
  		if ((p>i+1)||(q<j-1)) continue;  /* continue unless stack */
  
  #if 1
@@ -672,7 +677,38 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  #else
  	    /* duplicated code is faster than function call */
  
-@@ -667,8 +704,15 @@
+@@ -406,8 +445,19 @@
+
+       /* modular decomposition -------------------------------*/
+
+-      for (decomp = INF, k = i+1+TURN; k <= j-2-TURN; k++)
+-	decomp = MIN2(decomp, Fmi[k]+fML[indx[j]+k+1]);
++      /* When unpaired bases cost zero, extending either fragment cannot
++         increase its minimum. For equal left energies the earliest split
++         therefore dominates all later ones. Keep its index as j grows. */
++      k = j-2-TURN;
++      if (k >= i+1+TURN &&
++          (P->MLbase != 0 || count == 0 || Fmi[k] < Fmi[splits[count-1]]))
++        splits[count++] = k;
++
++      decomp = INF;
++      for (int s = 0; s < count; ++s) {
++        k = splits[s];
++        decomp = MIN2(decomp, Fmi[k]+fML[indx[j]+k+1]);
++      }
+
+       DMLi[j] = decomp;               /* store for use in ML decompositon */
+       new_fML = MIN2(new_fML,decomp);
+@@ -447,6 +497,8 @@
+     }
+   }
+
++  free(splits);
++
+   /* calculate energies of 5' and 3' fragments */
+
+   f5[TURN+1]=0;
+@@ -667,8 +719,15 @@
      bonus = 0;
  
      if (fold_constrained) {
@@ -690,7 +726,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      }
      if (noLonelyPairs)
        if (cij == c[indx[j]+i]) {
-@@ -706,8 +750,8 @@
+@@ -706,8 +765,8 @@
  	    if ((p>i+1)||(q<j-1)) continue;  /* continue unless stack */
  
  	/* energy = oldLoopEnergy(i, j, p, q, type, type_2); */
@@ -701,7 +737,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  
  	new = energy+c[indx[q]+p]+bonus;
  	traced = (cij == new);
-@@ -823,7 +867,8 @@
+@@ -823,7 +882,8 @@
  }
  /*---------------------------------------------------------------------------*/
  
@@ -711,7 +747,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
    int energy;
    energy = (size <= 30) ? P->hairpin[size] :
      P->hairpin[30]+(int)(P->lxc*log((size)/30.));
-@@ -893,7 +938,18 @@
+@@ -893,7 +953,18 @@
  
  /*--------------------------------------------------------------------------*/
  
@@ -731,7 +767,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  		      int si1, int sj1, int sp1, int sq1) {
    /* compute energy of degree 2 loop (stack bulge or interior) */
    int nl, ns, energy;
-@@ -901,6 +957,8 @@
+@@ -901,6 +972,8 @@
    if (n1>n2) { nl=n1; ns=n2;}
    else {nl=n2; ns=n1;}
  
@@ -740,7 +776,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
    if (nl == 0)
      return P->stack[type][type_2];    /* stack */
  
-@@ -1018,6 +1076,8 @@
+@@ -1018,6 +1091,8 @@
  /*---------------------------------------------------------------------------*/
  PRIVATE short  *pair_table;
  
@@ -749,7 +785,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  float energy_of_struct(const char *string, const char *structure)
  {
    int   energy;
-@@ -1043,7 +1103,7 @@
+@@ -1043,7 +1118,7 @@
    return  (float) energy/100.;
  }
  
@@ -758,7 +794,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
  			short *s, short *s1) {
    /* auxiliary function for kinfold,
       for most purposes call energy_of_struct instead */
-@@ -1056,6 +1116,7 @@
+@@ -1056,6 +1131,7 @@
  
    length = S[0];
    energy =  backtrack_type=='M' ? ML_Energy(0, 0) : ML_Energy(0, 1);
@@ -766,7 +802,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
    if (eos_debug>0)
      printf("External loop                           : %5d\n", energy);
    for (i=1; i<=length; i++) {
-@@ -1066,6 +1127,7 @@
+@@ -1066,6 +1142,7 @@
    for (i=1; !SAME_STRAND(i,length); i++) {
      if (!SAME_STRAND(i,pair_table[i])) {
        energy+=P->DuplexInit;
@@ -774,7 +810,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
        break;
      }
    }
-@@ -1125,8 +1187,8 @@
+@@ -1125,8 +1202,8 @@
        if (type_2==0) type_2=7;
        si1 = (i==1)? S1[length] : S1[i-1];
        sq1 = (q==length)? S1[1] : S1[q+1];
@@ -785,7 +821,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      } else { /* degree > 2 */
        en0 = ML_Energy(0, 0) - P->MLintern[0];
        if (dangles) {
-@@ -1212,10 +1274,11 @@
+@@ -1212,10 +1289,11 @@
      }
      /* energy += LoopEnergy(i, j, p, q, type, type_2); */
      if ( SAME_STRAND(i,p) && SAME_STRAND(q,j) )
@@ -799,7 +835,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      if (eos_debug>0)
        printf("Interior loop (%3d,%3d) %c%c; (%3d,%3d) %c%c: %5d\n",
  	     i,j,string[i-1],string[j-1],p,q,string[p-1],string[q-1], ee);
-@@ -1231,6 +1294,7 @@
+@@ -1231,6 +1309,7 @@
      else
        ee = ML_Energy(cut_in_loop(i), 1);
      energy += ee;
@@ -807,7 +843,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      if (eos_debug>0)
        printf("Hairpin  loop (%3d,%3d) %c%c              : %5d\n",
  	     i, j, string[i-1],string[j-1], ee);
-@@ -1252,6 +1316,7 @@
+@@ -1252,6 +1331,7 @@
      ee = (ii==0) ? ML_Energy(i,0) : ML_Energy(ii, 1);
    }
    energy += ee;
@@ -815,7 +851,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
    if (eos_debug>0)
      printf("Multi    loop (%3d,%3d) %c%c              : %5d\n",
  	   i,j,string[i-1],string[j-1],ee);
-@@ -1454,8 +1519,8 @@
+@@ -1454,8 +1534,8 @@
      }
      /* energy += LoopEnergy(i, j, p, q, type, type_2); */
      if ( SAME_STRAND(i,p) && SAME_STRAND(q,j) )
@@ -826,7 +862,7 @@ diff -X .gitignore -ur ViennaRNA-1.8.5_stock/lib/fold.c ViennaRNA-1.8.5/lib/fold
      else
        energy = ML_Energy(cut_in_loop(i), 1);
    }
-@@ -1506,38 +1571,42 @@
+@@ -1506,38 +1586,42 @@
      stack = (int *) space(sizeof(int)*(n+1));
  
      for(hx=0, j=1; j<=n; j++) {
