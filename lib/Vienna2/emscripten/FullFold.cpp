@@ -172,12 +172,15 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
     if (structString.empty() && !seqString.empty() && backtrack_type == 'F'
         && energy_set == 0 && nonstandards == nullptr && !gquad
         && HasNoCanonicalPairs(seqString)) {
+        forget_temperature_fold();
         update_fold_params();
         free_arrays();
         free(constraints);
         return new FullFoldResult{0.0, std::string(seqString.size(), '.')};
     }
-    double energy = fold(string, constraints);
+    double energy = structString.empty() && seqString.size() == strlen(string)
+        ? fold_temperature_edit(string, constraints)
+        : fold(string, constraints);
 
     FullFoldResult* result = new FullFoldResult();
     result->mfe = energy;
@@ -190,6 +193,7 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
 }
 
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString, const std::string& dotplotStructString) {
+    forget_temperature_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoDotPlotString = MakeCString(dotplotStructString);
     char* string = autoSeqString.get();
@@ -276,6 +280,7 @@ FullFoldResult* FullFoldWithBindingSite (const std::string& seqString, const std
 }
 
 FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string& structString) {
+    forget_temperature_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -321,6 +326,7 @@ FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string&
 }
 
 FullFoldResult* CoFoldSequenceWithBindingSite (const std::string& seqString, const std::string& structString, int switch_bp_i, int switch_bp_p, int switch_bp_j, int switch_bp_q, int switch_bp_bonus) {
+    forget_temperature_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
