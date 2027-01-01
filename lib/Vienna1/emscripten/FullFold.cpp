@@ -128,6 +128,7 @@ static char* InitConstraints (const char* string, const char* structure) {
 
 
 FullFoldResult* FullFoldDefault (const std::string& seqString, const std::string& structString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -180,12 +181,19 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
         && energy_set == 0 && nonstandards == nullptr
         && HasNoCanonicalPairs(seqString)) {
         // Keep the temperature-dependent parameters and pairing table in sync.
+        forget_game_fold();
         update_fold_params();
         free(constraints);
         return new FullFoldResult{0.0, std::string(seqString.size(), '.')};
     }
 
-    double energy = fold(string, constraints);
+    double energy;
+    if (structString.empty() && seqString.size() == strlen(string)) {
+        energy = fold_game_edit(string, constraints);
+    } else {
+        forget_game_fold();
+        energy = fold(string, constraints);
+    }
 
     FullFoldResult* result = new FullFoldResult();
     result->mfe = energy;
@@ -198,6 +206,7 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
 }
 
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString, const std::string& dotplotStructString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoDotPlotString = MakeCString(dotplotStructString);
     char* string = autoSeqString.get();
@@ -263,6 +272,7 @@ DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString, 
 }
 
 FullFoldResult* FullFoldWithBindingSite (const std::string& seqString, const std::string& structString, int switch_bp_i, int switch_bp_p, int switch_bp_j, int switch_bp_q, int switch_bp_bonus) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -284,6 +294,7 @@ FullFoldResult* FullFoldWithBindingSite (const std::string& seqString, const std
 }
 
 FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string& structString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -329,6 +340,7 @@ FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string&
 }
 
 FullFoldResult* CoFoldSequenceWithBindingSite (const std::string& seqString, const std::string& structString, int switch_bp_i, int switch_bp_p, int switch_bp_j, int switch_bp_q, int switch_bp_bonus) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
