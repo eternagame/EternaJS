@@ -174,7 +174,10 @@ export default class EternaFold extends Folder<true> {
         let result: FullFoldResult | null = null;
 
         try {
-            // can't do anything with structStr for now. constrained folding later.
+            if (this._lib.FoldStructure) {
+                return SecStruct.fromParens(this._lib.FoldStructure(seqStr), pseudoknots);
+            }
+            // Support older engine builds.
             result = this._lib.FullFoldDefault(seqStr, gamma);// , structStr || '');
             return SecStruct.fromParens(result.structure, pseudoknots);
         } catch (e) {

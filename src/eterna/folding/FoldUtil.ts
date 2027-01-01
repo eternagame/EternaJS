@@ -174,7 +174,7 @@ export default class FoldUtil {
         // Get pairs for each base via Threshknot heuristic
         while (newBP !== 0 && iteration <= maxIterations) {
             const currentBpList: number[][] = [];
-            const bpListFlat = bpList.flat();
+            const paired = new Set(bpList.flat());
             const Pmax = new Array(seq.length).fill(0);
 
             // Find max probability for each base, filtering out already paired bases
@@ -182,7 +182,7 @@ export default class FoldUtil {
                 const base1 = bpps[index];
                 const base2 = bpps[index + 1];
                 const prob = bpps[index + 2];
-                if (!(bpListFlat.includes(base1) || bpListFlat.includes(base2))) {
+                if (!(paired.has(base1) || paired.has(base2))) {
                     // -1 to account for 0 indexing
                     if (prob >= Pmax[base1 - 1]) Pmax[base1 - 1] = prob;
                     if (prob >= Pmax[base2 - 1]) Pmax[base2 - 1] = prob;
