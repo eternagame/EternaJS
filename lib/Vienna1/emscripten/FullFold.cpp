@@ -128,6 +128,7 @@ static char* InitConstraints (const char* string, const char* structure) {
 
 
 FullFoldResult* FullFoldDefault (const std::string& seqString, const std::string& structString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -146,6 +147,22 @@ FullFoldResult* FullFoldDefault (const std::string& seqString, const std::string
     free(constraints);
 
     return result;
+}
+
+// A canonical single strand with none of AU, GU or GC cannot form a pair.
+static bool HasNoCanonicalPairs(const std::string& sequence) {
+    enum : unsigned { A = 1u, C = 2u, G = 4u, U = 8u };
+    unsigned seen = 0;
+    for (char base : sequence) {
+        switch (base) {
+            case 'A': if (seen & U) return false; seen |= A; break;
+            case 'C': if (seen & G) return false; seen |= C; break;
+            case 'G': if (seen & (C | U)) return false; seen |= G; break;
+            case 'U': if (seen & (A | G)) return false; seen |= U; break;
+            default: return false;
+        }
+    }
+    return true;
 }
 
 FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& seqString, const std::string& structString) {
@@ -158,7 +175,25 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
     char* constraints = InitConstraints(string, structure);
 
     temperature = temperature_in;
-    double energy = fold(string, constraints);
+
+    // Skip the DP only when no base pair is possible under this model.
+    if (structString.empty() && !seqString.empty() && backtrack_type == 'F'
+        && energy_set == 0 && nonstandards == nullptr
+        && HasNoCanonicalPairs(seqString)) {
+        // Keep the temperature-dependent parameters and pairing table in sync.
+        forget_game_fold();
+        update_fold_params();
+        free(constraints);
+        return new FullFoldResult{0.0, std::string(seqString.size(), '.')};
+    }
+
+    double energy;
+    if (structString.empty() && seqString.size() == strlen(string)) {
+        energy = fold_game_edit(string, constraints);
+    } else {
+        forget_game_fold();
+        energy = fold(string, constraints);
+    }
 
     FullFoldResult* result = new FullFoldResult();
     result->mfe = energy;
@@ -171,6 +206,7 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
 }
 
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString, const std::string& dotplotStructString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoDotPlotString = MakeCString(dotplotStructString);
     char* string = autoSeqString.get();
@@ -236,6 +272,7 @@ DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString, 
 }
 
 FullFoldResult* FullFoldWithBindingSite (const std::string& seqString, const std::string& structString, int switch_bp_i, int switch_bp_p, int switch_bp_j, int switch_bp_q, int switch_bp_bonus) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -257,6 +294,7 @@ FullFoldResult* FullFoldWithBindingSite (const std::string& seqString, const std
 }
 
 FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string& structString) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
@@ -302,6 +340,7 @@ FullFoldResult* CoFoldSequence (const std::string& seqString, const std::string&
 }
 
 FullFoldResult* CoFoldSequenceWithBindingSite (const std::string& seqString, const std::string& structString, int switch_bp_i, int switch_bp_p, int switch_bp_j, int switch_bp_q, int switch_bp_bonus) {
+    forget_game_fold();
     auto autoSeqString = MakeCString(seqString);
     auto autoStructure = MakeCString(structString);
 
