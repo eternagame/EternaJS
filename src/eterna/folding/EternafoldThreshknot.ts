@@ -2,7 +2,7 @@ import EmscriptenUtil from 'eterna/emscripten/EmscriptenUtil';
 import SecStruct from 'eterna/rnatypes/SecStruct';
 import Sequence from 'eterna/rnatypes/Sequence';
 /* eslint-disable import/no-duplicates, import/no-unresolved */
-import EPars from 'eterna/EPars';
+import EPars, {RNABase} from 'eterna/EPars';
 import log from 'loglevel';
 import * as EternafoldLib from './engines/EternafoldLib';
 import EternaFold from './Eternafold';
@@ -95,8 +95,19 @@ export default class EternaFoldThreshknot extends EternaFold {
         pseudoknotted: boolean = false
     ): SecStruct {
         if (pseudoknotted) {
+            // Each pair needs at least one non-A base. The final helix
+            // filter discards isolated pairs, so one such base cannot suffice.
+            let nonA = 0;
+            for (const base of seq.baseArray) {
+                if (base !== RNABase.ADENINE) nonA++;
+                if (nonA >= 2) break;
+            }
+            if (nonA < 2 && /^[ACGU]+$/.test(seq.sequenceString())) {
+                return new SecStruct(new Array(seq.length).fill(-1));
+            }
             return FoldUtil.threshknot(this.getDotPlot(seq), seq, BasePairProbabilityTransform.LEAVE_ALONE, {
                 theta: 0.15,
+                minLenHelix: 2,
                 maxIterations: 3
             });
         } else {

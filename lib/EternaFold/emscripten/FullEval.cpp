@@ -47,49 +47,62 @@ FullEvalResult* FullEval (int temperature_in, const std::string& seqString, cons
 
 
 
-FullFoldResult* FullFoldDefault (const std::string& seqString, double const gamma) {
+// Prediction copies only a detached, sequence-free model. The temporary
+// registration map is released after loading the bundled numeric scores.
+static const InferenceEngine<float>& predictionModel() {
+    struct Model {
+        InferenceEngine<float> engine{false, 0};
 
-    ParameterManager<float> parameter_manager;
-    InferenceEngine<float> inference_engine(false, 0);
-    inference_engine.RegisterParameters(parameter_manager);
+        Model() {
+            ParameterManager<float> parameters;
+            engine.RegisterParameters(parameters);
+            std::vector<float> weights;
+            parameters.ReadFromFile("EternaFoldParams.v1", weights);
+            engine.LoadValues(weights);
+            engine.FreezePredictionParameters();
+        }
+    };
+    static const Model model;
+    return model.engine;
+}
 
-    SStruct sstruct;
-    sstruct.LoadString(seqString);
-    inference_engine.LoadSequence(sstruct);
+// The editor only reads the structure. FullFoldDefault also returns the
+// constrained partition score for callers that request it.
+static std::string predictStructure(const std::string& seqString, double* energy) {
+    InferenceEngine<float> engine(predictionModel());
+    SStruct input;
+    input.LoadString(seqString);
+    SStruct solution(input);
+    if (energy) {
+        engine.LoadSequence(input, true);
+        engine.ComputeViterbi();
+        solution.SetMapping(engine.PredictPairingsViterbi());
+    } else {
+        // This synchronous WASM module has one fixed, unconstrained prediction model.
+        static InferenceEngine<float>::EditHistory history;
+        solution.SetMapping(engine.PredictEdited(input, history));
+    }
+    const auto structure = solution.ConvertMappingToParens(solution.GetMapping()).substr(1);
+    if (energy) {
+        engine.LoadSequence(solution);
+        engine.UseConstraints(solution.GetMapping());
+        engine.ComputeInside();
+        *energy = 0.0 - engine.ComputeLogPartitionCoefficient();
+    }
+    return structure;
+}
 
-    std::vector<float> w;
-    // alter for eternafold
-    parameter_manager.ReadFromFile("EternaFoldParams.v1", w);
-    inference_engine.LoadValues(w);// * 2.71);
+std::string FoldStructure(const std::string& seqString) {
+    if (!seqString.empty() && seqString.find_first_not_of('A') == std::string::npos) {
+        return std::string(seqString.size(), '.');
+    }
+    return predictStructure(seqString, nullptr);
+}
 
-
-    // MEA
-    inference_engine.ComputeInside();
-    // float logZ_unconstrained = inference_engine.ComputeLogPartitionCoefficient();
-
-    // inference_engine.ComputeOutside();
-    // inference_engine.ComputePosterior();
-    // SStruct solution(sstruct);
-    // solution.SetMapping(inference_engine.PredictPairingsPosterior(gamma));
-
-    // MFE
-    inference_engine.ComputeViterbi();
-    SStruct solution(sstruct);
-    solution.SetMapping(inference_engine.PredictPairingsViterbi());
-
-
-
-    FullFoldResult* result = new FullFoldResult();
-    result->structure = solution.ConvertMappingToParens(solution.GetMapping()).substr(1);
-    // std::cout << "result structure " << result->structure << std::endl;
-
-    // Now use a constraint to this sequence to produce the energy.
-    inference_engine.LoadSequence(solution);
-    inference_engine.UseConstraints(solution.GetMapping());
-    inference_engine.ComputeInside();
-
-    result->mfe = 0.0 - inference_engine.ComputeLogPartitionCoefficient();
-    return result;
+FullFoldResult* FullFoldDefault(const std::string& seqString, double /* gamma */) {
+    double energy;
+    const auto structure = predictStructure(seqString, &energy);
+    return new FullFoldResult{energy, structure};
 }
 
 FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& seqString, double const gamma) {
@@ -98,28 +111,23 @@ FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& s
 
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString) {
 
-    ParameterManager<float> parameter_manager;
-    InferenceEngine<float> inference_engine(false, 0);
-    inference_engine.RegisterParameters(parameter_manager);
+    if (!seqString.empty() && seqString.find_first_not_of('A') == std::string::npos) {
+        return new DotPlotResult{0.0, {}};
+    }
 
+    InferenceEngine<float> inference_engine(predictionModel());
     SStruct sstruct;
     sstruct.LoadString(seqString);
     inference_engine.LoadSequence(sstruct);
 
-    std::vector<float> w;
-    // alter for eternafold
-    parameter_manager.ReadFromFile("EternaFoldParams.v1", w);
-    inference_engine.LoadValues(w);// * 2.71);
-
-
     // MEA
-    inference_engine.ComputeInside();
+    inference_engine.ComputeDotPlotInside();
     // float logZ_unconstrained = inference_engine.ComputeLogPartitionCoefficient();
 
     inference_engine.ComputeOutside();
     inference_engine.ComputePosterior();
 
-    auto posterior = inference_engine.GetPosterior(1e-5);
+    const auto& posterior = inference_engine.PosteriorValues();
     
     // ok, now how to index?
 
@@ -135,17 +143,12 @@ DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString) 
     for (int i = 0; i < tmpLength; i++) {
         for (int j = i+1; j < tmpLength; j++) {
             int k = i*(tmpLength+tmpLength-i-1)/2 + j;
-            if (posterior[k] < 1e-5) continue;
+            if (!(posterior[k] >= 1e-5)) continue;
 
             result->plot.push_back(i);
             result->plot.push_back(j);
             result->plot.push_back(posterior[k]);
         }
-    }
-
-    if (posterior) {
-        free(posterior);
-        posterior = NULL;
     }
 
     result->energy = energy;

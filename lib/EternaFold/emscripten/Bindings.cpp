@@ -42,6 +42,7 @@ EMSCRIPTEN_BINDINGS(EmscriptenBridge) {
         .property("mfe", &FullFoldResult::mfe)
         .property("structure", &FullFoldResult::structure);
 
+    function("FoldStructure", &FoldStructure);
     function("FullFoldDefault", &FullFoldDefault, allow_raw_pointers());
     function("FullFoldTemperature", &FullFoldTemperature, allow_raw_pointers());
     // function("FullFoldWithBindingSite", &FullFoldWithBindingSite, allow_raw_pointers());

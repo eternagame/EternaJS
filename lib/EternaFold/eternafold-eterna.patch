@@ -10,10 +10,25 @@ diff -X .gitignore -ur EternaFold_stock/src/Config.hpp EternaFold/src/Config.hpp
  const int C_MAX_SINGLE_LENGTH = 30;
  
  const int D_MAX_HAIRPIN_LENGTH = 30;
-diff -X .gitignore -ur EternaFold_stock/src/InferenceEngine.hpp EternaFold/src/InferenceEngine.hpp
---- EternaFold_stock/src/InferenceEngine.hpp	2020-06-24 19:35:52.340381905 -0400
-+++ EternaFold/src/InferenceEngine.hpp	2020-06-24 14:53:36.792429721 -0400
-@@ -21,7 +21,7 @@
+--- EternaFold_stock/src/InferenceEngine.hpp
++++ EternaFold/src/InferenceEngine.hpp
+@@ -5,9 +5,15 @@
+ #ifndef INFERENCEENGINE_HPP
+ #define INFERENCEENGINE_HPP
+
++#include <memory>
++#include <limits>
++#ifdef __wasm_simd128__
++#include <type_traits>
++#endif
+ #include <queue>
+ #include <vector>
+ #include <string>
++#include <cstdint>
+ #include "Config.hpp"
+ #include "SStruct.hpp"
+ #include "ParameterManager.hpp"
+@@ -21,13 +27,16 @@
  template<class RealT>
  class InferenceEngine
  {
@@ -22,6 +37,785 @@ diff -X .gitignore -ur EternaFold_stock/src/InferenceEngine.hpp EternaFold/src/I
  
      const bool allow_noncomplementary;
      unsigned char char_mapping[256];
+     int is_complementary[M+1][M+1];
+     bool cache_initialized;
+     ParameterManager<RealT> *parameter_manager;
++    // Copies of one frozen model share this identity, never the registration map.
++    struct PredictionGeneration {};
++    std::shared_ptr<const PredictionGeneration> prediction_generation;
+     
+     int num_data_sources;
+     // dimensions
+@@ -271,7 +280,25 @@
+
+     std::vector<RealT> GetCounts();
+     void ClearCounts();
++#if FAST_SINGLE_BRANCH_LOOPS
++    struct SingleLoopWindows {
++        int stride;
++        std::vector<std::uint32_t> pairs;
++        std::vector<int> last_forced;
++
++        std::uint32_t Candidates(int r, int j, int q_min) const {
++            const int word = r * stride + (j >> 5) + 1;
++            const std::uint64_t both = (std::uint64_t(pairs[word-1]) << 32) | pairs[word];
++            const std::uint32_t window = both >> (31 - (j & 31));
++            q_min = std::max(q_min, last_forced[j]);
++            return window & (UINT32_MAX >> (31 - (j - q_min)));
++        }
++    };
++    SingleLoopWindows BuildSingleLoopWindows() const;
++#endif
++    template<bool DotPlot> void ComputeInsideImpl();
+     void InitializeCache();
++    void FillViterbi(int last_changed, bool reuse, const int* next_change);
+     void FinalizeCounts();
+
+     // EM inference
+@@ -314,10 +341,14 @@
+     void RegisterParameters(ParameterManager<RealT> &parameter_manager);
+                             
+     // load sequence
+-    void LoadSequence(const SStruct &sstruct);
++    void LoadSequence(const SStruct &sstruct, bool for_viterbi = false);
+     
+     // load parameter values                        
+     void LoadValues(const std::vector<RealT> &values);
++    void FreezePredictionParameters() {
++        parameter_manager = nullptr;
++        prediction_generation = std::make_shared<PredictionGeneration>();
++    }
+     
+     // load loss function
+     void UseLoss(const std::vector<int> &true_mapping, RealT example_loss);
+@@ -325,6 +356,15 @@
+     // use constraints
+     void UseConstraints(const std::vector<int> &true_mapping);
+
++    // A caller may retain this opaque workspace only for a fixed prediction model.
++    class EditHistory {
++        friend class InferenceEngine<RealT>;
++        std::shared_ptr<const PredictionGeneration> generation;
++        std::string sequence;
++        std::vector<int> fct, fmt, fm1t;
++        std::vector<RealT> fcv, fmv, fm1v;
++    };
++    std::vector<int> PredictEdited(const SStruct& input, EditHistory& history);
+     // Viterbi inference
+     void ComputeViterbi();
+     RealT GetViterbiScore() const;
+@@ -333,12 +373,14 @@
+
+     // MEA inference
+     void ComputeInside();
++    void ComputeDotPlotInside();
+     RealT ComputeLogPartitionCoefficient() const;
+     void ComputeOutside();
+     std::vector<RealT> ComputeFeatureCountExpectations();
+     void ComputePosterior();
+     std::vector<int> PredictPairingsPosterior(const RealT gamma) const;
+     std::vector<int> PredictPairingsPosteriorCentroid(const RealT gamma) const;
++    const std::vector<RealT>& PosteriorValues() const { return posterior; }
+     RealT *GetPosterior(const RealT posterior_cutoff) const;
+     
+     // EM inference
+--- EternaFold_stock/src/InferenceEngine.ipp
++++ EternaFold/src/InferenceEngine.ipp
+@@ -269,7 +269,7 @@
+     
+     // equivalent to:
+     //   return N*(N+1)/2 - (N-i)*(N-i+1)/2 - i;
+-    return i*(N+N-i-1)/2;
++    return static_cast<int>(static_cast<long long>(i)*(2LL*N-i-1)/2);
+ }
+
+ //////////////////////////////////////////////////////////////////////
+@@ -385,6 +385,7 @@
+     char buffer2[1000];
+
+     cache_initialized = false;
++    prediction_generation.reset();
+     this->parameter_manager = &parameter_manager;
+     parameter_manager.ClearParameters();
+     
+@@ -954,15 +955,25 @@
+ //////////////////////////////////////////////////////////////////////
+
+ template<class RealT>
+-void InferenceEngine<RealT>::LoadSequence(const SStruct &sstruct)
++void InferenceEngine<RealT>::LoadSequence(const SStruct &sstruct, bool for_viterbi)
+ {
+     cache_initialized = false;
+     
+     // compute dimensions
+     L = sstruct.GetLength();
+-    SIZE = (L+1)*(L+2) / 2;
++    const long long cells = (L+1LL)*(L+2LL)/2;
++    if (cells > std::numeric_limits<int>::max())
++        Error("Sequence too long for triangular table indices.");
++    SIZE = static_cast<int>(cells);
++#if FAST_HELIX_LENGTHS
++    const bool need_helix = !for_viterbi || PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR;
++    if (need_helix && (2LL*L+1)*L > std::numeric_limits<int>::max())
++        Error("Sequence too long for helix table indices.");
++#endif
+ #if PROFILE
+     N = sstruct.GetNumSequences();
++    if ((L+1LL)*(L+1LL) > std::numeric_limits<int>::max())
++        Error("Sequence too long for profile table indices.");
+     SIZE2 = (L+1)*(L+1);
+ #endif
+
+@@ -1031,7 +1042,10 @@
+ #endif
+
+ #if FAST_HELIX_LENGTHS
+-    cache_score_helix_sums.clear();                  cache_score_helix_sums.resize((2*L+1)*L);
++    cache_score_helix_sums.clear();
++    // With both terms disabled, Viterbi never calls ScoreHelix.
++    if (need_helix)
++        cache_score_helix_sums.resize((2*L+1)*L);
+ #endif
+
+     // convert sequences to index representation
+@@ -1368,7 +1382,7 @@
+ #if FAST_HELIX_LENGTHS
+     // precompute helix partial sums
+     FillScores(cache_score_helix_sums.begin(), cache_score_helix_sums.end(), RealT(0));
+-    for (int i = L; i >= 1; i--)
++    for (int i = cache_score_helix_sums.empty() ? 0 : L; i >= 1; i--)
+     {
+         for (int j = i+3; j <= L; j++)
+         {
+@@ -1607,7 +1621,7 @@
+ #if FAST_HELIX_LENGTHS
+     // precompute helix partial sums
+     FillScores(cache_score_helix_sums.begin(), cache_score_helix_sums.end(), RealT(0));
+-    for (int i = L; i >= 1; i--)
++    for (int i = cache_score_helix_sums.empty() ? 0 : L; i >= 1; i--)
+     {
+         for (int j = i+3; j <= L; j++)
+         {
+@@ -1677,6 +1691,8 @@
+ void InferenceEngine<RealT>::LoadValues(const std::vector<RealT> &values)
+ {
+
++    if (!parameter_manager) Error("Register parameters before loading values.");
++    prediction_generation.reset();
+     if (values.size() != parameter_manager->GetNumLogicalParameters()) Error("Parameter size mismatch.");
+
+     cache_initialized = false;
+@@ -1698,6 +1714,7 @@
+ template<class RealT>
+ std::vector<RealT> InferenceEngine<RealT>::GetCounts()
+ {
++    if (!parameter_manager) Error("Register parameters before accessing counts.");
+     std::vector<RealT> counts(parameter_manager->GetNumLogicalParameters());
+     
+     // clear counts for physical parameters
+@@ -1720,6 +1737,7 @@
+ template<class RealT>
+ void InferenceEngine<RealT>::ClearCounts()
+ {
++    if (!parameter_manager) Error("Register parameters before accessing counts.");
+     // clear counts for physical parameters
+     for (size_t i = 0; i < parameter_manager->GetNumLogicalParameters(); i++)
+     {
+@@ -1818,7 +1836,7 @@
+     // reverse helix partial sums    
+     std::vector<std::pair<RealT,RealT> > reverse_sums(cache_score_helix_sums);
+     
+-    for (int i = 1; i <= L; i++)
++    for (int i = 1; !reverse_sums.empty() && i <= L; i++)
+     {
+         for (int j = L; j >= i+3; j--)
+         {
+@@ -2081,7 +2099,7 @@
+     // reverse helix partial sums
+     std::vector<std::pair<RealT,RealT> > reverse_sums(cache_score_helix_sums);
+     
+-    for (int i = 1; i <= L; i++)
++    for (int i = 1; !reverse_sums.empty() && i <= L; i++)
+     {
+         for (int j = L; j >= i+3; j--)
+         {
+@@ -3270,30 +3288,80 @@
+ template<class RealT>
+ void InferenceEngine<RealT>::ComputeViterbi()
+ {
++    FillViterbi(L,false,nullptr);
++}
++
++template<class RealT>
++std::vector<int> InferenceEngine<RealT>::PredictEdited(const SStruct& input, EditHistory& history)
++{
++    const auto& seq = input.GetSequences()[0]; // 1-based, with sentinel
++    if (history.generation != prediction_generation || history.sequence.size() != seq.size())
++        history = EditHistory{};
++    LoadSequence(input,true);
++    // Keep at most 32 MiB of DP history per module. Larger inputs still fold fully.
++    constexpr size_t budget = 32 * 1024 * 1024;
++    if (!prediction_generation || size_t(SIZE) > budget / (3*(sizeof(int)+sizeof(RealT))) ||
++        PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR || PROFILE) {
++        history = EditHistory{};
++        ComputeViterbi();
++        return PredictPairingsViterbi();
++    }
++    const bool same_length = history.sequence.size()==seq.size();
++    bool reuse = same_length && history.sequence!=seq;
++    int hi=L;
++    std::vector<int> next_change;
++    if (reuse) {
++        while (history.sequence[hi]==seq[hi]) --hi;
++        next_change.assign(L+2,L+2);
++        long long clean_cells = static_cast<long long>(L-hi)*(L-hi+1)/2;
++        for (int i=hi; i>=0; --i) {
++            next_change[i] = seq[i]==history.sequence[i] ? next_change[i+1] : i;
++            clean_cells += std::max(next_change[i]-i-1,0);
++        }
++        // Widely scattered changes leave too little work to skip. Both
++        // branches compute the same recurrence; the threshold only selects work.
++        reuse = clean_cells * 8 >= SIZE;
++    }
++    auto swap_tables = [&] {
++        FCt.swap(history.fct); FMt.swap(history.fmt); FM1t.swap(history.fm1t);
++        FCv.swap(history.fcv); FMv.swap(history.fmv); FM1v.swap(history.fm1v);
++    };
++    // Mark invalid before borrowing. An interrupted fold cannot publish stale tables.
++    history.sequence.clear();
++    swap_tables();
++    FillViterbi(hi,reuse,next_change.data());
++    auto pairs = PredictPairingsViterbi();
++    swap_tables();
++    history.sequence = seq;
++    history.generation = prediction_generation;
++    return pairs;
++}
++
++template<class RealT>
++void InferenceEngine<RealT>::FillViterbi(int last_changed, bool reuse, const int* next_change)
++{
+     InitializeCache();
+    
+ #if SHOW_TIMINGS
+     double starting_time = GetSystemTime();
+ #endif
+
+-#if CANDIDATE_LIST
+-    std::vector<int> candidates;
+-    candidates.reserve(L+1);
+-    long long int candidates_seen = 0;
+-    long long int candidates_possible = 0;
++#if CANDIDATE_LIST && !SIMPLE_FM2
++    std::vector<RealT> split_score(L+1);
++    std::vector<int> split_at(L+1);
+ #endif
+     
+     // initialization
+
+     F5t.clear(); F5t.resize(L+1, -1);
+-    FCt.clear(); FCt.resize(SIZE, -1);
+-    FMt.clear(); FMt.resize(SIZE, -1);
+-    FM1t.clear(); FM1t.resize(SIZE, -1);
++    if (!reuse) FCt.assign(SIZE, -1);
++    if (!reuse) FMt.assign(SIZE, -1);
++    if (!reuse) FM1t.assign(SIZE, -1);
+
+     F5v.clear(); F5v.resize(L+1, RealT(NEG_INF));
+-    FCv.clear(); FCv.resize(SIZE, RealT(NEG_INF));
+-    FMv.clear(); FMv.resize(SIZE, RealT(NEG_INF));
+-    FM1v.clear(); FM1v.resize(SIZE, RealT(NEG_INF));
++    if (!reuse) FCv.assign(SIZE, RealT(NEG_INF));
++    if (!reuse) FMv.assign(SIZE, RealT(NEG_INF));
++    if (!reuse) FM1v.assign(SIZE, RealT(NEG_INF));
+     
+ #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
+     FEt.clear(); FEt.resize(SIZE, -1);
+@@ -3302,15 +3370,67 @@
+     FNv.clear(); FNv.resize(SIZE, RealT(NEG_INF));
+ #endif
+     
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++    static_assert(C_MAX_SINGLE_LENGTH < 32, "Single-loop mask requires a 32-bit window");
++    struct InnerPair {
++        unsigned int partners;
++        RealT base_pair;
++        RealT junction;
++    };
++    const int window = C_MAX_SINGLE_LENGTH + 1;
++    std::vector<InnerPair> inner_pairs(window * (L+1));
++    struct Upper { RealT fc, bp, junction; };
++    const int block = 32, blocks = L/block + 1;
++    std::vector<Upper> bounds(window * blocks);
++    RealT max_length[window];
++    for (int left = 0; left < window; ++left) {
++        max_length[left] = cache_score_single[left][0].first;
++        for (int right = 1; left+right < window; ++right)
++            max_length[left] = std::max(max_length[left],cache_score_single[left][right].first);
++    }
++    std::vector<int> last_required_pair(L+1);
++    for (int j = 1; j <= L; ++j)
++        last_required_pair[j] = allow_unpaired_position[j] ? last_required_pair[j-1] : j;
++#endif
++
+     for (int i = L; i >= 0; i--)
+     {
+         
+-#if CANDIDATE_LIST
+-        candidates.clear();
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++        if (reuse && i > last_changed + C_MAX_SINGLE_LENGTH) continue;
++        // The single-loop recurrence only reads p in [i, i+C_MAX_SINGLE_LENGTH].
++        if (i > 0) {
++            InnerPair* row = inner_pairs.data() + (i % window) * (L+1);
++            Upper* upper = bounds.data() + (i % window)*blocks;
++            std::fill(upper, upper+blocks, Upper{RealT(NEG_INF),RealT(NEG_INF),RealT(NEG_INF)});
++            unsigned int run = 0;
++            for (int q = i+2; q < L; ++q) {
++                run <<= 1;
++                if (allow_paired[offset[i+1]+q]) {
++                    run |= 1U;
++                    row[q].base_pair = ScoreBasePair(i+1,q);
++                    row[q].junction = ScoreJunctionB(q,i);
++                    auto& b = upper[q/block];
++                    b.fc = std::max(b.fc,FCv[offset[i+1]+q-1]);
++                    b.bp = std::max(b.bp,row[q].base_pair);
++                    b.junction = std::max(b.junction,row[q].junction);
++                }
++                row[q].partners = run;
++            }
++        }
++#endif
++
++#if CANDIDATE_LIST && !SIMPLE_FM2
++        if (reuse && i > last_changed) continue;
++        std::fill(split_score.begin()+i, split_score.end(), RealT(NEG_INF));
++        std::fill(split_at.begin()+i, split_at.end(), -1);
+ #endif
+         
+         for (int j = i; j <= L; j++)
+         {
++            // Every cell depends only on bases [i,j+1]. Replay the split
++            // scatter even on an unchanged prefix to seed future dirty columns.
++            const bool dirty = !reuse || (i <= last_changed && j+1 >= next_change[i]);
+             // FM2[i,j] = MAX (i<k<j : FM1[i,k] + FM[k,j])
+
+             RealT FM2v = RealT(NEG_INF);
+@@ -3339,15 +3459,8 @@
+             
+ #else
+             
+-            for (register size_t kp = 0; kp < candidates.size(); kp++)
+-            {
+-                register const int k = candidates[kp];
+-                UPDATE_MAX(FM2v, FM2t, FM1v[offset[i]+k] + FMv[offset[k]+j], k);
+-            }
+-            
+-            candidates_seen += (long long int) candidates.size();
+-            candidates_possible += (long long int) std::max(j-i-1,0);
+-            
++            FM2v = split_score[j];
++            FM2t = split_at[j];
+ #endif
+             
+ #endif
+@@ -3526,7 +3639,12 @@
+             //
+             // Multi-branch loops are scored as [a + b * (# unpaired) + c * (# branches)]
+             
+-            if (0 < i && j < L && allow_paired[offset[i]+j+1])
++            if (dirty && reuse) {
++                // A formerly legal outer pair may have disappeared in this edit.
++                FCv[offset[i]+j] = RealT(NEG_INF);
++                FCt[offset[i]+j] = -1;
++            }
++            if (dirty && 0 < i && j < L && allow_paired[offset[i]+j+1])
+             {
+                 
+                 RealT best_v = RealT(NEG_INF);
+@@ -3566,16 +3684,40 @@
+                     for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j); p++)
+                     {
+                         if (p > i && !allow_unpaired_position[p]) break;
+-                        int q_min = std::max(p+2,p-i+j-C_MAX_SINGLE_LENGTH);
++                        if (p+2 > j) break;
++                        const int q_min = std::max(std::max(p+2,p-i+j-C_MAX_SINGLE_LENGTH),last_required_pair[j]);
++                        const InnerPair* row = inner_pairs.data() + (p % window) * (L+1);
+                         const RealT *FCptr = &(FCv[offset[p+1]-1]);
+-                        for (int q = j; q >= q_min; q--)
++#if !defined(HAMMING_LOSS) && !PARAMS_BULGE_0x2_NUCLEOTIDES && !PARAMS_BULGE_0x3_NUCLEOTIDES && !PARAMS_INTERNAL_1x2_NUCLEOTIDES && !PARAMS_INTERNAL_2x2_NUCLEOTIDES
++                        if (p-i >= 2) {
++                            const Upper* upper = bounds.data() + (p % window)*blocks;
++                            const auto& a = upper[q_min/block];
++                            const auto& b = upper[j/block];
++                            // Two blocks cover at most 31 consecutive q. Round the
++                            // termwise upper bound in exactly the scoring order.
++                            RealT ceiling = score_other + max_length[p-i] + std::max(a.fc,b.fc)
++                                + std::max(a.bp,b.bp) + std::max(a.junction,b.junction) + RealT(0);
++                            if (ceiling <= best_v) continue;
++                        }
++#endif
++                        unsigned int partners = row[j].partners;
++                        while (partners)
+                         {
+-                            if (q < j && !allow_unpaired_position[q+1]) break;
+-                            if (!allow_paired[offset[p+1]+q]) continue;
+-                            
++                            const int q = j - __builtin_ctz(partners);
++                            if (q < q_min) break;
++                            partners &= partners - 1;
++                            // Only 0x1, 1x0 and 1x1 have a nucleotide-specific term in this model.
++                            // The stack is handled separately and must never call ScoreSingleNucleotides.
++                            RealT extra = RealT(0);
++#if !defined(HAMMING_LOSS) && !PARAMS_BULGE_0x2_NUCLEOTIDES && !PARAMS_BULGE_0x3_NUCLEOTIDES && !PARAMS_INTERNAL_1x2_NUCLEOTIDES && !PARAMS_INTERNAL_2x2_NUCLEOTIDES
++                            if (p-i <= 1 && j-q <= 1 && (p != i || q != j))
++#else
++                            if (p != i || q != j)
++#endif
++                                extra = ScoreSingleNucleotides(i,j,p,q);
+                             RealT score = (p == i && q == j) ?
+                                 (score_helix + FCptr[q]) :
+-                                (score_other + cache_score_single[p-i][j-q].first + FCptr[q] + ScoreBasePair(p+1,q) + ScoreJunctionB(q,p) + ScoreSingleNucleotides(i,j,p,q));
++                                (score_other + cache_score_single[p-i][j-q].first + FCptr[q] + row[q].base_pair + row[q].junction + extra);
+                             
+                             if (score > best_v)
+                             {
+@@ -3613,7 +3755,7 @@
+             //
+             //            (assuming 0 < i < i+2 <= j < L)
+             
+-            if (0 < i && i+2 <= j && j < L)
++            if (dirty && 0 < i && i+2 <= j && j < L)
+             {
+                 RealT best_v = RealT(NEG_INF);
+                 int best_t = -1;
+@@ -3641,7 +3783,7 @@
+                 FM1t[offset[i]+j] = best_t;
+             }
+             
+-#if CANDIDATE_LIST
++#if CANDIDATE_LIST && !SIMPLE_FM2
+             
+             // If there exists some i <= k < j for which
+             //   FM1[i,k] + FM[k,j] >= FM1[i,j]
+@@ -3654,8 +3796,40 @@
+             // j as a candidate partition point for future j' values
+             // only if FM1[i,j] > FM1[i,k] + FM[k,j] for all k.
+             
+-            if (FM1v[offset[i]+j] > FM2v)
+-                candidates.push_back(j);
++            const RealT candidate = FM1v[offset[i]+j];
++            if (candidate > FM2v) {
++                // Add this split to all future columns while its FM row is contiguous.
++                // Successive candidates arrive in the original increasing order.
++                int end = j+1;
++#ifdef __wasm_simd128__
++                if constexpr (std::is_same<RealT,float>::value) {
++                    using F4 = float __attribute__((vector_size(16)));
++                    using I4 = int __attribute__((vector_size(16)));
++                    const F4 left = {candidate,candidate,candidate,candidate};
++                    const I4 cut = {j,j,j,j};
++                    for (; end+3 <= L; end+=4) {
++                        F4 right, old;
++                        I4 old_cuts;
++                        __builtin_memcpy(&right, &FMv[offset[j]+end], 16);
++                        __builtin_memcpy(&old, &split_score[end], 16);
++                        __builtin_memcpy(&old_cuts, &split_at[end], 16);
++                        const F4 scores = left + right;
++                        const I4 better = scores > old;
++                        const F4 updated = better ? scores : old;
++                        const I4 cuts = better ? cut : old_cuts;
++                        __builtin_memcpy(&split_score[end], &updated, 16);
++                        __builtin_memcpy(&split_at[end], &cuts, 16);
++                    }
++                }
++#endif
++                for (; end <= L; ++end) {
++                    const RealT score = candidate + FMv[offset[j]+end];
++                    if (score > split_score[end]) {
++                        split_score[end] = score;
++                        split_at[end] = j;
++                    }
++                }
++            }
+ #endif
+             
+             // FM[i,j] = optimal energy for substructure belonging to a
+@@ -3668,7 +3842,7 @@
+             //
+             //            (assuming 0 < i < i+2 <= j < L)
+             
+-            if (0 < i && i+2 <= j && j < L)
++            if (dirty && 0 < i && i+2 <= j && j < L)
+             {
+                 RealT best_v = RealT(NEG_INF);
+                 int best_t = -1;
+@@ -4095,9 +4269,57 @@
+ // Run inside algorithm.
+ //////////////////////////////////////////////////////////////////////
+
++#if FAST_SINGLE_BRANCH_LOOPS
++// Pack the existing pairing decisions, with a zero guard word per row.
++// Consecutive bits run towards smaller q, as in the original loop.
++template<class RealT>
++typename InferenceEngine<RealT>::SingleLoopWindows InferenceEngine<RealT>::BuildSingleLoopWindows() const
++{
++    static_assert(C_MAX_SINGLE_LENGTH < 32, "Single-loop window exceeds one word");
++    SingleLoopWindows windows;
++    windows.stride = (L >> 5) + 2;
++    windows.pairs.resize((L+1) * windows.stride);
++    windows.last_forced.resize(L+1);
++    for (int j = 1; j <= L; ++j)
++        windows.last_forced[j] = allow_unpaired_position[j] ? windows.last_forced[j-1] : j;
++    for (int r = 1; r < L; ++r)
++    {
++        for (int j = r+1; j < L; ++j)
++        {
++            if (allow_paired[offset[r]+j])
++                windows.pairs[r * windows.stride + (j >> 5) + 1] |= std::uint32_t(1) << (31 - (j & 31));
++        }
++    }
++    return windows;
++}
++#endif
++
+ template<class RealT>
+ void InferenceEngine<RealT>::ComputeInside()
+ {
++    ComputeInsideImpl<false>();
++}
++
++// The specialized traversal belongs only to the unconstrained dot-plot entry point.
++template<class RealT>
++void InferenceEngine<RealT>::ComputeDotPlotInside()
++{
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++    ComputeInsideImpl<true>();
++#else
++    ComputeInside();
++#endif
++}
++
++template<class RealT>
++template<bool DotPlot>
++void InferenceEngine<RealT>::ComputeInsideImpl()
++{
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++    SingleLoopWindows windows;
++    if constexpr (DotPlot) windows = BuildSingleLoopWindows();
++#endif
++
+     InitializeCache();
+         
+ #if SHOW_TIMINGS
+@@ -4116,36 +4338,41 @@
+     FNi.clear(); FNi.resize(SIZE, RealT(NEG_INF));
+ #endif
+
++    std::vector<RealT> fm2_row;
++    if constexpr (DotPlot) fm2_row.resize(L+1);
+     for (int i = L; i >= 0; i--)
+     {
++        if constexpr (DotPlot) std::fill(fm2_row.begin()+i, fm2_row.end(), RealT(NEG_INF));
+         for (int j = i; j <= L; j++)
+         {
+             
+-            // FM2[i,j] = SUM (i<k<j : FM1[i,k] + FM[k,j])
+-            
+             RealT FM2i = RealT(NEG_INF);
+-            
++            if constexpr (DotPlot) {
++                FM2i = fm2_row[j];
++            } else {
++
+ #if SIMPLE_FM2
+-            
+-            for (int k = i+1; k < j; k++)
+-                Fast_LogPlusEquals(FM2i, FM1i[offset[i]+k] + FMi[offset[k]+j]);
+-            
++
++                for (int k = i+1; k < j; k++)
++                    Fast_LogPlusEquals(FM2i, FM1i[offset[i]+k] + FMi[offset[k]+j]);
++
+ #else
+-            
+-            if (i+2 <= j)
+-            {
+-                const RealT *p1 = &(FM1i[offset[i]+i+1]);
+-                const RealT *p2 = &(FMi[offset[i+1]+j]);
+-                for (register int k = i+1; k < j; k++)
++
++                if (i+2 <= j)
+                 {
+-                    Fast_LogPlusEquals(FM2i, (*p1) + (*p2));
+-                    ++p1;
+-                    p2 += L-k;
++                    const RealT *p1 = &(FM1i[offset[i]+i+1]);
++                    const RealT *p2 = &(FMi[offset[i+1]+j]);
++                    for (register int k = i+1; k < j; k++)
++                    {
++                        Fast_LogPlusEquals(FM2i, (*p1) + (*p2));
++                        ++p1;
++                        p2 += L-k;
++                    }
+                 }
+-            }
+-            
++
+ #endif
+-            
++            }
++
+ #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
+
+             // FN[i,j] = optimal energy for substructure between positions
+@@ -4334,22 +4561,28 @@
+                     RealT score_helix = (i+2 <= j ? ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
+                     RealT score_other = ScoreJunctionB(i,j);
+                     
+-                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j); p++)
++                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j-2); p++)
+                     {
+                         if (p > i && !allow_unpaired_position[p]) break;
+                         int q_min = std::max(p+2,p-i+j-C_MAX_SINGLE_LENGTH);
+                         const RealT *FCptr = &(FCi[offset[p+1]-1]);
+-                        for (int q = j; q >= q_min; q--)
+-                        {
+-                            if (q < j && !allow_unpaired_position[q+1]) break;
+-                            if (!allow_paired[offset[p+1]+q]) continue;
+-                            
++                        auto accumulate = [&](int q) {
+                             RealT score = (p == i && q == j) ?
+                                 (score_helix + FCptr[q]) :
+                                 (score_other + cache_score_single[p-i][j-q].first + FCptr[q] + ScoreBasePair(p+1,q) +
+                                  ScoreJunctionB(q,p) + ScoreSingleNucleotides(i,j,p,q));
+                             
+                             Fast_LogPlusEquals(sum_i, score);
++                        };
++                        if constexpr (DotPlot) {
++                            auto candidates = windows.Candidates(p+1, j, q_min);
++                            for (; candidates; candidates &= candidates - 1)
++                                accumulate(j - __builtin_ctz(candidates));
++                        } else {
++                            for (int q = j; q >= q_min; --q) {
++                                if (q < j && !allow_unpaired_position[q+1]) break;
++                                if (allow_paired[offset[p+1]+q]) accumulate(q);
++                            }
+                         }
+                     }
+                 }
+@@ -4432,6 +4665,15 @@
+                 
+                 FMi[offset[i]+j] = sum_i;
+             }
++
++            // For every target end, visit all split points j in ascending order.
++            // Row j of FMi is already final because the outer i loop descends.
++            if constexpr (DotPlot) {
++                if (j <= i) continue;
++                const RealT left = FM1i[offset[i]+j];
++                for (int end = j+1; end <= L; ++end)
++                    Fast_LogPlusEquals(fm2_row[end], left + FMi[offset[j]+end]);
++            }
+         }
+     }
+     
+@@ -4475,6 +4717,10 @@
+ template<class RealT>
+ void InferenceEngine<RealT>::ComputeOutside()
+ {
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++    const auto windows = BuildSingleLoopWindows();
++#endif
++
+     InitializeCache();
+     
+ #if SHOW_TIMINGS    
+@@ -4759,15 +5005,15 @@
+                     RealT score_helix = (i+2 <= j ? FCo[offset[i]+j] + ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
+                     RealT score_other = FCo[offset[i]+j] + ScoreJunctionB(i,j);
+                     
+-                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j); p++)
++                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j-2); p++)
+                     {
+                         if (p > i && !allow_unpaired_position[p]) break;
+                         int q_min = std::max(p+2,p-i+j-C_MAX_SINGLE_LENGTH);
+                         RealT *FCptr = &(FCo[offset[p+1]-1]);
+-                        for (int q = j; q >= q_min; q--)
++                        auto candidates = windows.Candidates(p+1, j, q_min);
++                        for (; candidates; candidates &= candidates - 1)
+                         {
+-                            if (q < j && !allow_unpaired_position[q+1]) break;
+-                            if (!allow_paired[offset[p+1]+q]) continue;
++                            const int q = j - __builtin_ctz(candidates);
+                             
+                             Fast_LogPlusEquals(FCptr[q], 
+                                                (p == i && q == j) ?
+@@ -5628,7 +5874,11 @@
+
+ template<class RealT>
+ void InferenceEngine<RealT>::ComputePosterior()
+-{ 
++{
++#if FAST_SINGLE_BRANCH_LOOPS && !(PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR)
++    const auto windows = BuildSingleLoopWindows();
++#endif
++
+     posterior.clear();
+     posterior.resize(SIZE, RealT(0));
+     
+@@ -5641,30 +5891,7 @@
+         for (int j = i; j <= L; j++)
+         {
+             
+-            // FM2[i,j] = SUM (i<k<j : FM1[i,k] + FM[k,j])
+-            
+-            RealT FM2i = RealT(NEG_INF);
+-            
+-#if SIMPLE_FM2
+-      
+-            for (int k = i+1; k < j; k++)
+-                Fast_LogPlusEquals(FM2i, FM1i[offset[i]+k] + FMi[offset[k]+j]);
+-            
+-#else
+-            
+-            if (i+2 <= j)
+-            {
+-                const RealT *p1 = &(FM1i[offset[i]+i+1]);
+-                const RealT *p2 = &(FMi[offset[i+1]+j]);
+-                for (register int k = i+1; k < j; k++)
+-                {
+-                    Fast_LogPlusEquals(FM2i, (*p1) + (*p2));
+-                    ++p1;
+-                    p2 += L-k;
+-                }
+-            }
+-      
+-#endif
++            // No posterior update uses the inside FM2 sum.
+
+ #if PARAMS_HELIX_LENGTH || PARAMS_ISOLATED_BASE_PAIR
+             
+@@ -5851,15 +6078,15 @@
+                     RealT score_helix = (i+2 <= j ? outside + ScoreBasePair(i+1,j) + ScoreHelixStacking(i,j+1) : 0);
+                     RealT score_other = outside + ScoreJunctionB(i,j);
+                     
+-                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j); p++)
++                    for (int p = i; p <= std::min(i+C_MAX_SINGLE_LENGTH,j-2); p++)
+                     {
+                         if (p > i && !allow_unpaired_position[p]) break;
+                         int q_min = std::max(p+2,p-i+j-C_MAX_SINGLE_LENGTH);
+                         const RealT *FCptr = &(FCi[offset[p+1]-1]);
+-                        for (int q = j; q >= q_min; q--)
++                        auto candidates = windows.Candidates(p+1, j, q_min);
++                        for (; candidates; candidates &= candidates - 1)
+                         {
+-                            if (q < j && !allow_unpaired_position[q+1]) break;
+-                            if (!allow_paired[offset[p+1]+q]) continue;
++                            const int q = j - __builtin_ctz(candidates);
+                             
+                             posterior[offset[p+1]+q] +=
+                                 Fast_Exp(p == i && q == j ?
 diff -X .gitignore -ur EternaFold_stock/src/ParameterManager.ipp EternaFold/src/ParameterManager.ipp
 --- EternaFold_stock/src/ParameterManager.ipp	2020-06-24 14:51:01.315532154 -0400
 +++ EternaFold/src/ParameterManager.ipp	2020-06-24 14:53:36.792429721 -0400

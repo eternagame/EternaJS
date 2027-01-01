@@ -24,6 +24,7 @@ struct DotPlotResult {
     std::vector<double> plot;
 };
 
+std::string FoldStructure(const std::string& seqString);
 FullFoldResult* FullFoldDefault (const std::string& seqString, double const gamma = 0.7);
 FullFoldResult* FullFoldTemperature (double temperature_in, const std::string& seqString, double const gamma = 0.7);
 DotPlotResult* GetDotPlot (double temperature_in, const std::string& seqString);
